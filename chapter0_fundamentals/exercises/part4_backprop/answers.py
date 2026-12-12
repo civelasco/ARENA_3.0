@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
 import numpy as np
+from liveplot import LivePlot
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
@@ -583,5 +584,521 @@ tests.test_backprop_float_arg(Tensor)
 tests.test_backprop_shared_parent(Tensor)
 tests.test_backprop_grad_accumulation(Tensor)
 tests.test_backprop_broadcast_shapes(Tensor)
+
+# %%
+
+def negative_back(grad_out: Arr, out: Arr, x: Arr) -> Arr:
+    """Backward function for f(x) = -x elementwise."""
+    return -grad_out
+
+negative = wrap_forward_fn(np.negative)
+BACK_FUNCS.add_back_func(np.negative, 0, negative_back)
+
+tests.test_negative_back(Tensor)
+
+# %%
+def exp_back(grad_out: Arr, out: Arr, x: Arr) -> Arr:
+    """Backward function for f(x) = exp(x) elementwise."""
+    return out*grad_out
+
+
+exp = wrap_forward_fn(np.exp)
+BACK_FUNCS.add_back_func(np.exp, 0, exp_back)
+
+tests.test_exp_back(Tensor)
+
+# %%
+def reshape_back(grad_out: Arr, out: Arr, x: Arr, new_shape: tuple[int, ...]) -> Arr:
+    """Backward function for torch.reshape."""
+    return grad_out.reshape(x.shape)
+
+
+reshape = wrap_forward_fn(np.reshape)
+BACK_FUNCS.add_back_func(np.reshape, 0, reshape_back)
+
+tests.test_reshape_back(Tensor)
+
+# %%
+def permute_back(grad_out: Arr, out: Arr, x: Arr, axes: tuple[int, ...]) -> Arr:
+    """
+    Backward function for torch.permute. Works by inverting the transposition in the forward
+    function.
+    """
+    ndim = len(axes)
+    axes_sort = np.array([ax % ndim for ax in axes])
+    return np.transpose(grad_out,axes=np.argsort(axes_sort))
+
+
+BACK_FUNCS.add_back_func(np.transpose, 0, permute_back)
+permute = wrap_forward_fn(np.transpose)
+
+tests.test_permute_back(Tensor)
+
+# %%
+def sum_back(
+    grad_out: Arr, 
+    out: Arr, 
+    x: Arr, 
+    dim: "int | tuple[int, ...] | None" = None, 
+    keepdim: bool = False
+) -> Arr:
+    """Backward function for torch.sum"""
+    if (not keepdim) and (dim is not None):
+        grad_out = np.expand_dims(grad_out, dim)
+    return np.broadcast_to(grad_out, x.shape)
+    
+
+def _sum(x: Arr, dim: "int | tuple[int, ...] | None" = None, keepdim: bool = False) -> Arr:
+    """Like torch.sum, calling np.sum internally."""
+    return np.asarray(np.sum(x, axis=dim, keepdims=keepdim))
+
+
+sum = wrap_forward_fn(_sum)
+BACK_FUNCS.add_back_func(_sum, 0, sum_back)
+
+tests.test_sum_keepdim_false(Tensor)
+tests.test_sum_keepdim_true(Tensor)
+tests.test_sum_dim_none(Tensor)
+tests.test_sum_nonscalar_grad_out(Tensor)
+
+# %%
+add = wrap_forward_fn(np.add)
+subtract = wrap_forward_fn(np.subtract)
+true_divide = wrap_forward_fn(np.true_divide)
+
+BACK_FUNCS.add_back_func(np.add,         0, lambda grad_out, out, x, y: unbroadcast(grad_out, x))
+BACK_FUNCS.add_back_func(np.add,         1, lambda grad_out, out, x, y: unbroadcast(grad_out, y))
+BACK_FUNCS.add_back_func(np.subtract,    0, lambda grad_out, out, x, y: unbroadcast(grad_out, x))
+BACK_FUNCS.add_back_func(np.subtract,    1, lambda grad_out, out, x, y: unbroadcast(-grad_out, y))
+BACK_FUNCS.add_back_func(np.true_divide, 0, lambda grad_out, out, x, y: unbroadcast(grad_out/y, x))
+BACK_FUNCS.add_back_func(np.true_divide, 1, lambda grad_out, out, x, y: unbroadcast(-x*grad_out/y**2, y))
+
+
+tests.test_add_broadcasted(Tensor)
+tests.test_subtract_broadcasted(Tensor)
+tests.test_truedivide_broadcasted(Tensor)
+
+# %%
+Index = int | slice | None | Arr | Tensor | tuple[int | slice | None | Arr | Tensor, ...]
+
+
+def coerce_index(index: Index) -> "int | slice | None | Arr | tuple[int | slice | None | Arr, ...]":
+    """Helper function: converts any Tensors in the index (on their own or inside a tuple) to numpy arrays."""
+    if isinstance(index, Tensor):
+        return index.array
+    if isinstance(index, tuple):
+        return tuple(i.array if isinstance(i, Tensor) else i for i in index)
+    return index
+
+
+def _getitem(x: Arr, index: Index) -> Arr:
+    """Like x[index] when x is a torch.Tensor."""
+    return np.asarray(x[coerce_index(index)])
+
+
+def getitem_back(grad_out: Arr, out: Arr, x: Arr, index: Index) -> Arr:
+    """
+    Backwards function for _getitem.
+
+    Hint: use np.add.at(a, indices, b)
+    This function works just like a[indices] += b, except that it allows for repeated indices.
+    """
+    new_grad_out = np.zeros_like(x)
+    np.add.at(new_grad_out, coerce_index(index), grad_out)
+    return new_grad_out
+
+
+getitem = wrap_forward_fn(_getitem)
+BACK_FUNCS.add_back_func(_getitem, 0, getitem_back)
+
+tests.test_coerce_index(coerce_index, Tensor)
+
+# %%
+def _argmax(x: Arr, dim: "int | None" = None, keepdim: bool = False) -> Arr:
+    """Like torch.argmax."""
+    result = np.argmax(x, axis=dim)
+    if keepdim:
+        return np.expand_dims(result, axis=([] if dim is None else dim))
+    return np.asarray(result)
+
+
+argmax = wrap_forward_fn(_argmax, is_differentiable=False)
+
+a = Tensor([1.0, 0.0, 3.0, 4.0], requires_grad=True)
+b = a.argmax()
+assert not b.requires_grad
+assert b.recipe is None
+assert b.item() == 3
+
+# %%
+def add_(x: Tensor, other: Tensor, alpha: float = 1.0) -> Tensor:
+    """Like torch.add_. Compute x += other * alpha in-place and return tensor."""
+    np.add(x.array, other.array * alpha, out=x.array)
+    return x
+
+
+def sub_(x: Tensor, other: Tensor, alpha: float = 1.0) -> Tensor:
+    """Like torch.sub_. Compute x -= other * alpha in-place and return tensor."""
+    np.subtract(x.array, other.array * alpha, out=x.array)
+    return x
+
+
+def safe_example():
+    """This example should work properly."""
+    a = Tensor([0.0, 1.0, 2.0, 3.0], requires_grad=True)
+    b = Tensor([2.0, 3.0, 4.0, 5.0], requires_grad=True)
+    a.add_(b)
+    c = a * b
+    c.sum().backward()
+    assert a.grad is not None and np.allclose(a.grad.array, [2.0, 3.0, 4.0, 5.0])
+    assert b.grad is not None and np.allclose(b.grad.array, [2.0, 4.0, 6.0, 8.0])
+
+
+def unsafe_example():
+    """
+    This example is expected to compute the wrong gradients, because dc/db is calculated using the
+    modified a.
+    """
+    a = Tensor([0.0, 1.0, 2.0, 3.0], requires_grad=True)
+    b = Tensor([2.0, 3.0, 4.0, 5.0], requires_grad=True)
+    c = a * b
+    a.add_(b)
+    c.sum().backward()
+    if a.grad is not None and np.allclose(a.grad.array, [2.0, 3.0, 4.0, 5.0]):
+        print("Grad wrt a is OK!")
+    else:
+        print("Grad wrt a is WRONG!")
+    if b.grad is not None and np.allclose(b.grad.array, [0.0, 1.0, 2.0, 3.0]):
+        print("Grad wrt b is OK!")
+    else:
+        print("Grad wrt b is WRONG!")
+
+
+safe_example()
+unsafe_example()
+
+# %%
+tests.test_mixed_scalar_mul(Tensor)
+
+# %%
+def maximum_back0(grad_out: Arr, out: Arr, x: Arr, y: Arr | float) -> Arr:
+    """Backwards function for max(x, y) wrt x."""
+    bool_sum = (x > y) + 0.5 * (x == y)
+    return unbroadcast(grad_out * bool_sum, x)
+
+
+def maximum_back1(grad_out: Arr, out: Arr, x: Arr | float, y: Arr) -> Arr:
+    """Backwards function for max(x, y) wrt y."""
+    bool_sum = (x < y) + 0.5 * (x == y)
+    return unbroadcast(grad_out * bool_sum, y)
+
+maximum = wrap_forward_fn(np.maximum)
+BACK_FUNCS.add_back_func(np.maximum, 0, maximum_back0)
+BACK_FUNCS.add_back_func(np.maximum, 1, maximum_back1)
+
+tests.test_maximum(Tensor)
+tests.test_maximum_broadcasted(Tensor)
+
+# %%
+def relu(x: Tensor) -> Tensor:
+    """Like torch.nn.functional.relu(x, inplace=False)."""
+    return maximum(0,x)
+
+tests.test_relu(Tensor)
+
+# %%
+def _matmul2d(x: Arr, y: Arr) -> Arr:
+    """Matrix multiply restricted to the case where both inputs are exactly 2D."""
+    return x @ y
+
+# Aij = xik ykj
+# dL/dxij = dL/dAkl dAkl/dxij = dL/dAkl d(xkp ypl)/dxij
+#         = dL/dAil yjl = dL/dA @ y^T 
+
+def matmul2d_back0(grad_out: Arr, out: Arr, x: Arr, y: Arr) -> Arr:
+    return grad_out@y.transpose()
+
+# dL/dxij = dL/dAkl dAkl/yij = dL/dAkl d(xkp ypl)/dyij
+#         = dL/dAkj xki = x^T @ dL/dA 
+
+def matmul2d_back1(grad_out: Arr, out: Arr, x: Arr, y: Arr) -> Arr:
+    return x.transpose()@grad_out
+
+
+matmul = wrap_forward_fn(_matmul2d)
+BACK_FUNCS.add_back_func(_matmul2d, 0, matmul2d_back0)
+BACK_FUNCS.add_back_func(_matmul2d, 1, matmul2d_back1)
+
+tests.test_matmul2d(Tensor)
+
+# %%
+class Parameter(Tensor):
+    def __init__(self, tensor: Tensor, requires_grad: bool = True):
+        """Share the array with the provided tensor."""
+        super().__init__(tensor.array, requires_grad=requires_grad)
+
+    def __repr__(self) -> str:
+        return f"Parameter containing:\n{super().__repr__()}"
+
+
+tests.test_parameter(Parameter, Tensor)
+
+# %%
+class Module:
+    _modules: dict[str, "Module"]
+    _parameters: dict[str, Parameter]
+
+    def __init__(self):
+        self._modules: dict[str, "Module"] = {}
+        self._parameters: dict[str, Parameter] = {}
+
+    def modules(self) -> Iterator["Module"]:
+        """Return the direct child modules of this module, not including self."""
+        yield from self._modules.values()
+
+    def parameters(self, recurse: bool = True) -> Iterator[Parameter]:
+        """
+        Return an iterator over Module parameters.
+
+        recurse: if True, the iterator includes parameters of submodules, recursively.
+        """
+        yield from self._parameters.values()
+        if recurse:
+            for mod in self.modules():
+                yield from mod.parameters(recurse=True)
+
+    def __setattr__(self, key: str, val: Any):
+        """
+        If val is a Parameter or Module, store it in the appropriate _parameters or _modules dict.
+        Otherwise, call __setattr__ from the superclass.
+        """
+        # The use of `pop` here ensures reassigning a name from Parameter to Module 
+        # (or back) doesn't leave a stale entry in the other registry, 
+        # which `parameters()` / `modules()` would keep yielding. Matches torch.nn.Module
+        if isinstance(val, Parameter):
+            self._modules.pop(key, None)
+            self._parameters[key] = val
+        elif isinstance(val, Module):
+            self._parameters.pop(key, None)
+            self._modules[key] = val
+        super().__setattr__(key, val)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self.forward(*args, **kwargs)
+
+    def forward(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError("Subclasses must implement forward!")
+
+    def __repr__(self) -> str:
+        _indent = lambda s_, nSpaces: re.sub("\n", "\n" + (" " * nSpaces), s_)
+        lines = [f"({key}): {_indent(repr(module), 2)}" for key, module in self._modules.items()]
+        return "".join(
+            [
+                self.__class__.__name__ + "(",
+                "\n  " + "\n  ".join(lines) + "\n" if lines else "",
+                ")",
+            ]
+        )
+
+
+tests.test_module(Module, Parameter, Tensor)
+
+# %%
+class Linear(Module):
+    weight: Parameter
+    bias: Parameter | None
+
+    def __init__(self, in_features: int, out_features: int, bias: bool = True):
+        """
+        A simple linear (technically, affine) transformation.
+
+        The fields should be named `weight` and `bias` for compatibility with PyTorch.
+        If `bias` is False, set `self.bias` to None.
+        """
+        super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        sf = 1/np.sqrt(in_features)
+        self.weight = Parameter(Tensor(2 * sf * (np.random.rand(out_features, in_features)-0.5)))
+        self.bias   = Parameter(Tensor(2 * sf * (np.random.rand(out_features)-0.5))) if bias else None
+
+    def forward(self, x: Tensor) -> Tensor:
+        """
+        x: shape (*, in_features)
+        Return: shape (*, out_features)
+        """
+        W = self.weight
+        b = self.bias if self.bias is not None else 0.0
+        return x@W.T+b
+
+    def extra_repr(self) -> str:
+        return f"in_features={self.in_features}, out_features={self.out_features}, bias={self.bias is not None}"
+
+
+tests.test_linear(Linear, Tensor)
+
+# %%
+class ReLU(Module):
+    def forward(self, x: Tensor) -> Tensor:
+        return relu(x)
+
+# %%
+class MLP(Module):
+    def __init__(self):
+        super().__init__()
+        self.linear1 = Linear(28 * 28, 64)
+        self.linear2 = Linear(64, 64)
+        self.relu1 = ReLU()
+        self.relu2 = ReLU()
+        self.output = Linear(64, 10)
+
+    def forward(self, x: Tensor) -> Tensor:
+        x = x.reshape((x.shape[0], 28 * 28))
+        x = self.relu1(self.linear1(x))
+        x = self.relu2(self.linear2(x))
+        x = self.output(x)
+        return x
+
+# %%
+def cross_entropy(logits: Tensor, true_labels: Tensor) -> Tensor:
+    """Like torch.nn.functional.cross_entropy with reduction='none'.
+
+    logits: shape (batch, classes)
+    true_labels: shape (batch,). Each element is the index of the correct label in the logits.
+
+    Return: shape (batch, ) containing the per-example loss.
+    """
+
+    batch_size = logits.shape[0] 
+    logit_max  = Tensor(logits.array.max(-1,keepdims=True))
+    logits     = logits - logit_max
+    logprobs   = logits - logits.exp().sum(-1,keepdim=True).log()
+    return -logprobs[arange(0,batch_size), true_labels]
+
+
+tests.test_cross_entropy(Tensor, cross_entropy)
+
+# %%
+class NoGrad:
+    """Context manager that disables grad inside the block. Like torch.no_grad."""
+
+    was_enabled: bool
+
+    def __enter__(self):
+        """
+        Method which is called whenever the context manager is entered, i.e. at the start of the
+        `with NoGrad():` block. This disables gradient tracking (but stores the value it had before,
+        so we can set it back to this on exit).
+        """
+        global grad_tracking_enabled
+        self.was_enabled = grad_tracking_enabled
+        grad_tracking_enabled = False
+
+    def __exit__(self, type: Any, value: Any, traceback: Any):
+        """
+        Method which is called whenever we exit the context manager. This sets the global
+        `grad_tracking_enabled` variable back to the value it had before we entered the context
+        manager.
+        """
+        global grad_tracking_enabled
+        grad_tracking_enabled = self.was_enabled
+
+
+tests.test_no_grad(Tensor, NoGrad)
+
+# %%
+class SGD:
+    def __init__(self, params: Iterable[Parameter], lr: float):
+        """Vanilla SGD with no additional features."""
+        self.params = list(params)
+        self.lr = lr
+
+    def zero_grad(self):
+        """Iterates through params, and sets all grads to None."""
+        for p in self.params:
+            p.grad = None
+
+    def step(self):
+        """Iterates through params, and updates each of them by subtracting `param.grad * lr`."""
+        with NoGrad():
+            for p in self.params:
+                p -= p.grad * self.lr
+
+
+tests.test_sgd(Parameter, Tensor, SGD)
+
+# %%
+train_loader, test_loader = get_mnist()
+visualize(train_loader)
+
+# %%
+def train(model: MLP, train_loader: DataLoader, optimizer: SGD, epoch: int, plot: LivePlot):
+    for data, target in plot(train_loader, desc=f"Epoch {epoch}"):
+        data, target = Tensor(data.numpy()), Tensor(target.numpy())
+        optimizer.zero_grad()
+        output = model(data)
+        loss = cross_entropy(output, target).sum() / len(output)
+        loss.backward()
+        for p in model.parameters():
+            assert p.grad is not None, (
+                "A parameter has no gradient after `loss.backward()`, so backprop never reached it. Common causes: "
+                "`wrap_forward_fn` using `type(x) == Tensor` instead of `isinstance` (so `Parameter` is skipped), or "
+                "`backprop` not recording gradients for every leaf with `requires_grad=True`."
+            )
+        optimizer.step()
+        plot.log(train_loss=loss.item())
+
+
+def test(model: MLP, test_loader: DataLoader, plot: LivePlot):
+    test_loss = 0
+    test_accuracy = 0
+    with NoGrad():
+        for data, target in test_loader:
+            data, target = Tensor(data.numpy()), Tensor(target.numpy())
+            output: Tensor = model(data)
+            test_loss += cross_entropy(output, target).sum().item()
+            pred = output.argmax(dim=1, keepdim=True)
+            test_accuracy += (pred == target.reshape(pred.shape)).sum().item()
+    n_data = len(test_loader.dataset)
+    test_loss /= n_data
+    print(f"Test set:  Avg loss: {test_loss:.3f}, Accuracy: {test_accuracy}/{n_data} ({test_accuracy / n_data:.1%})")
+    plot.log(test_accuracy=test_accuracy / n_data)
+
+# %%
+# Cap BLAS threads: the matmuls here are small enough that on a many-core machine, the default
+# (one thread per core) is dominated by thread-sync overhead and can be ~10x slower than 4 threads.
+# Feel free to adjust/remove if this causes problems.
+
+try:
+    from threadpoolctl import threadpool_limits
+
+    threadpool_limits(4)
+except ImportError:
+    pass  # threadpoolctl isn't installed (it usually comes with scikit-learn), so leave the defaults
+
+num_epochs = 5
+model = MLP()
+start = time.time()
+optimizer = SGD(model.parameters(), 0.01)
+
+# Training loss on the left y-axis, test accuracy on the right. The x-axis counts examples seen.
+plot = LivePlot(
+    "train_loss | test_accuracy",
+    total=num_epochs * len(train_loader),
+    unit="examples",
+    unit_scale=train_loader.batch_size,
+    si_xticks=True,  # x ticks as 100k, 200k, ... (300,000 in full would overlap)
+)
+plot["train_loss"].set_ylabel("loss")
+plot["test_accuracy"].set_ylabel("test acc")
+plot["test_accuracy"].set_ylim(0, 1)
+
+test(model, test_loader, plot)  # pre-training baseline
+for epoch in range(num_epochs):
+    train(model, train_loader, optimizer, epoch, plot)
+    test(model, test_loader, plot)
+plot.finish()
+
+print(f"\nCompleted in {time.time() - start: .2f}s")
 
 # %%
