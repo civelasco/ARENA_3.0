@@ -104,3 +104,484 @@ def forward_and_back(a: Arr, b: Arr, c: Arr) -> tuple[Arr, Arr, Arr]:
 
 tests.test_forward_and_back(forward_and_back)
 # %%
+
+@dataclass(frozen=True)
+class Recipe:
+    """Extra information necessary to run backpropagation. You don't need to modify this."""
+
+    func: Callable
+    "The 'inner' Numpy function that does the actual forward computation."
+    "Note, we call it 'inner' to distinguish it from the wrapper we'll create for it later on."
+
+    args: tuple
+    "The input arguments passed to func."
+    "For instance, if func=np.sum then args would be a length-1 tuple with the tensor to be summed."
+
+    kwargs: dict[str, Any]
+    "Keyword arguments passed to func."
+    "For instance, if func was np.sum then kwargs might contain 'axis' and 'keepdims'."
+
+    parents: dict[int, "Tensor"]
+    "Map from positional argument index to the Tensor at that position."
+    "For passing gradients back along the computational graph."
+
+# %%
+class BackwardFuncLookup:
+    def __init__(self):
+        self.back_func = {}
+
+    def add_back_func(self, forward_fn: Callable, arg_position: int, back_fn: Callable):
+        key = (forward_fn, arg_position)
+        self.back_func[key] = back_fn
+        pass
+
+    def get_back_func(self, forward_fn: Callable, arg_position: int) -> Callable:
+        key = (forward_fn, arg_position)
+        return self.back_func[key]
+
+
+BACK_FUNCS = BackwardFuncLookup()
+
+BACK_FUNCS.add_back_func(np.log, 0, log_back)
+BACK_FUNCS.add_back_func(np.multiply, 0, multiply_back0)
+BACK_FUNCS.add_back_func(np.multiply, 1, multiply_back1)
+
+tests.test_backward_func_lookup(BackwardFuncLookup, log_back, multiply_back0, multiply_back1)
+
+# %%
+import torch
+layer = torch.nn.Linear(3, 4)
+input = torch.ones(3)
+output = layer(input)
+
+print(layer.weight.is_leaf)       # -> True
+print(layer.weight.requires_grad) # -> True
+
+print(output.is_leaf)             # -> False
+print(output.requires_grad)       # -> True
+
+print(input.is_leaf)              # -> True
+print(input.requires_grad)        # -> False
+
+# %%
+class Tensor:
+    """
+    A drop-in replacement for torch.Tensor supporting a subset of features.
+    """
+
+    array: Arr
+    "The underlying array. Can be shared between multiple Tensors."
+    requires_grad: bool
+    "If True, calling functions or methods on this tensor will track relevant data for backprop."
+    grad: "Tensor | None"
+    "Backpropagation will accumulate gradients into this field."
+    recipe: "Recipe | None"
+    "Extra information necessary to run backpropagation."
+
+    def __init__(self, array: Arr | np.generic | list | float, requires_grad : bool = False):
+        self.array = array if isinstance(array, Arr) else np.array(array)
+        if self.array.dtype == np.float64:
+            self.array = self.array.astype(np.float32)
+        self.requires_grad = requires_grad
+        self.grad = None
+        self.recipe = None
+        "If not None, this tensor's array was created as recipe.func(*recipe.args, **recipe.kwargs)."
+
+    def __neg__(self) -> "Tensor":
+        return negative(self)
+
+    def __add__(self, other: "Tensor | float") -> "Tensor":
+        return add(self, other)
+
+    def __radd__(self, other: "Tensor | float") -> "Tensor":
+        return add(other, self)
+
+    def __sub__(self, other: "Tensor | float") -> "Tensor":
+        return subtract(self, other)
+
+    def __rsub__(self, other: "Tensor | float") -> "Tensor":
+        return subtract(other, self)
+
+    def __mul__(self, other: "Tensor | float") -> "Tensor":
+        return multiply(self, other)
+
+    def __rmul__(self, other: "Tensor | float") -> "Tensor":
+        return multiply(other, self)
+
+    def __truediv__(self, other: "Tensor | float") -> "Tensor":
+        return true_divide(self, other)
+
+    def __rtruediv__(self, other: "Tensor | float") -> "Tensor":
+        return true_divide(other, self)
+
+    def __matmul__(self, other: "Tensor") -> "Tensor":
+        return matmul(self, other)
+
+    def __rmatmul__(self, other: "Tensor") -> "Tensor":
+        return matmul(other, self)
+
+    def __eq__(self, other: "Tensor | float") -> "Tensor":
+        return eq(self, other)
+
+    def __repr__(self) -> str:
+        return f"Tensor({repr(self.array)}, requires_grad={self.requires_grad})"
+
+    def __len__(self) -> int:
+        if self.array.ndim == 0:
+            raise TypeError
+        return self.array.shape[0]
+
+    def __hash__(self) -> int:
+        return id(self)
+
+    def __getitem__(self, index) -> "Tensor":
+        return getitem(self, index)
+
+    def add_(self, other: "Tensor", alpha: float = 1.0) -> "Tensor":
+        add_(self, other, alpha=alpha)
+        return self
+
+    def sub_(self, other: "Tensor", alpha: float = 1.0) -> "Tensor":
+        sub_(self, other, alpha=alpha)
+        return self
+
+    def __iadd__(self, other: "Tensor") -> "Tensor":
+        self.add_(other)
+        return self
+
+    def __isub__(self, other: "Tensor") -> "Tensor":
+        self.sub_(other)
+        return self
+
+    @property
+    def T(self) -> "Tensor":
+        return permute(self, axes=(-1, -2))
+
+    def item(self):
+        return self.array.item()
+
+    def sum(self, dim: "int | tuple[int, ...] | None" = None, keepdim: bool = False) -> "Tensor":
+        return sum(self, dim=dim, keepdim=keepdim)
+
+    def log(self) -> "Tensor":
+        return log(self)
+
+    def exp(self) -> "Tensor":
+        return exp(self)
+
+    def reshape(self, new_shape: "tuple[int, ...]") -> "Tensor":
+        return reshape(self, new_shape)
+
+    def permute(self, dims: "tuple[int, ...]") -> "Tensor":
+        return permute(self, dims)
+
+    def maximum(self, other: "Tensor | float") -> "Tensor":
+        return maximum(self, other)
+
+    def relu(self) -> "Tensor":
+        return relu(self)
+
+    def argmax(self, dim: int | None = None, keepdim: bool = False) -> "Tensor":
+        return argmax(self, dim=dim, keepdim=keepdim)
+
+    def uniform_(self, low: float, high: float) -> "Tensor":
+        self.array[:] = np.random.uniform(low, high, self.array.shape)
+        return self
+
+    def backward(self, end_grad: "Arr | Tensor | None" = None):
+        if isinstance(end_grad, Arr):
+            end_grad = Tensor(end_grad)
+        backprop(self, end_grad)
+
+    def size(self, dim: "int | None" = None) -> "tuple[int, ...] | int":
+        if dim is None:
+            return self.shape
+        return self.shape[dim]
+
+    @property
+    def shape(self) -> "tuple[int, ...]":
+        return self.array.shape
+
+    @property
+    def ndim(self) -> int:
+        return self.array.ndim
+
+    @property
+    def is_leaf(self) -> bool:
+        """Same as https://pytorch.org/docs/stable/generated/torch.Tensor.is_leaf.html"""
+        if self.requires_grad and self.recipe and self.recipe.parents:
+            return False
+        return True
+
+    def __bool__(self) -> bool:
+        if np.array(self.shape).prod() != 1:
+            raise RuntimeError("bool value of Tensor with more than one value is ambiguous")
+        return bool(self.item())
+
+
+def empty(*shape: int) -> Tensor:
+    """Like torch.empty."""
+    return Tensor(np.empty(shape))
+
+
+def zeros(*shape: int) -> Tensor:
+    """Like torch.zeros."""
+    return Tensor(np.zeros(shape))
+
+
+def arange(start: int, end: int, step: int = 1) -> Tensor:
+    """Like torch.arange(start, end)."""
+    return Tensor(np.arange(start, end, step=step))
+
+
+def tensor(array: Arr, requires_grad: bool = False) -> Tensor:
+    """Like torch.tensor."""
+    return Tensor(array, requires_grad=requires_grad)
+
+# %%
+def log_forward(x: Tensor) -> Tensor:
+    """Performs np.log on a Tensor object."""
+    logarray = np.log(x.array)
+
+    requires_grad = grad_tracking_enabled and x.requires_grad
+
+    logtens = Tensor(logarray,requires_grad=requires_grad)
+
+    if requires_grad:
+        logtens.recipe = Recipe(args=(x.array,),func=np.log,kwargs={},parents={0:x})
+    return logtens
+
+log = log_forward
+tests.test_log(Tensor, log_forward)
+tests.test_log_no_grad(Tensor, log_forward)
+a = Tensor([1], requires_grad=True)
+grad_tracking_enabled = False
+b = log_forward(a)
+grad_tracking_enabled = True
+assert not b.requires_grad, "should not require grad if grad tracking globally disabled"
+assert b.recipe is None, "should not create recipe if grad tracking globally disabled"
+
+# %%
+def multiply_forward(a: Tensor | float, b: Tensor | float) -> Tensor:
+    """Performs np.multiply on a Tensor object."""
+    assert isinstance(a, Tensor) or isinstance(b, Tensor)
+
+    # Get all function arguments as non-tensors (i.e. either ints or arrays)
+    arg_a = a.array if isinstance(a, Tensor) else a
+    arg_b = b.array if isinstance(b, Tensor) else b
+
+    a_requires_grad = False
+    b_requires_grad = False
+    parents = {}
+    if isinstance(a,Tensor):
+        a_requires_grad = a.requires_grad
+        parents[0] = a
+    if isinstance(b,Tensor):
+        b_requires_grad = b.requires_grad
+        parents[1] = b
+    ab_requires_grad = a_requires_grad or b_requires_grad
+    
+    requires_grad = grad_tracking_enabled and ab_requires_grad
+    
+    mult_tens = Tensor(np.float64(arg_a*arg_b),requires_grad=requires_grad)
+    if requires_grad:
+        mult_tens.recipe = Recipe(func=np.multiply, args=(arg_a,arg_b), kwargs={}, parents=parents)
+    return mult_tens
+
+multiply = multiply_forward
+tests.test_multiply(Tensor, multiply_forward)
+tests.test_multiply_no_grad(Tensor, multiply_forward)
+tests.test_multiply_float(Tensor, multiply_forward)
+a = Tensor([2], requires_grad=True)
+b = Tensor([3], requires_grad=True)
+grad_tracking_enabled = False
+b = multiply_forward(a, b)
+grad_tracking_enabled = True
+assert not b.requires_grad, "should not require grad if grad tracking globally disabled"
+assert b.recipe is None, "should not create recipe if grad tracking globally disabled"
+
+# %%
+def wrap_forward_fn(numpy_func: Callable, is_differentiable: bool = True) -> Callable:
+    """
+    Args:
+        numpy_func:
+            takes any number of positional arguments, some of which may be NumPy arrays, and any
+            number of keyword arguments which we aren't allowing to be NumPy arrays at present. It
+            returns a single NumPy array.
+
+        is_differentiable:
+            if True, numpy_func is differentiable with respect to some input argument, so we may
+            need to track information in a Recipe. If False, we definitely don't need to track
+            information.
+
+    Returns:
+        tensor_func
+            It has the same signature as numpy_func, except it operates on Tensors instead of Arr.
+    """
+
+    def tensor_func(*args: Any, **kwargs: Any) -> Tensor:
+        # Get all function arguments as non-tensors (i.e. either ints or arrays)
+        arg_arrays = tuple([(a.array if isinstance(a, Tensor) else a) for a in args])
+
+        vars_require_grad = False
+        for a in args:
+            if isinstance(a, Tensor):
+                vars_require_grad = vars_require_grad or a.requires_grad
+        
+        requires_grad = is_differentiable and vars_require_grad and grad_tracking_enabled
+
+        # here, we have to unpack the variables to pass them as args and kwargs
+        out = Tensor(numpy_func(*arg_arrays,**kwargs),requires_grad=requires_grad)        
+        if requires_grad:
+            # the parents should be Tensors, not arrays!
+            parents = {i:a for i,a in enumerate(args) if isinstance(a,Tensor)}
+
+            out.recipe = Recipe(func=numpy_func, args=arg_arrays, kwargs=kwargs, parents=parents)
+        return out
+
+    return tensor_func
+
+
+def _sum(x: Arr, dim: "int | tuple[int, ...] | None" = None, keepdim: bool = False) -> Arr:
+    # need to be careful with sum, because kwargs have different names in torch and numpy
+    return np.asarray(np.sum(x, axis=dim, keepdims=keepdim))
+
+
+log = wrap_forward_fn(np.log)
+multiply = wrap_forward_fn(np.multiply)
+eq = wrap_forward_fn(np.equal, is_differentiable=False)
+sum = wrap_forward_fn(_sum)
+
+tests.test_log(Tensor, log)
+tests.test_log_no_grad(Tensor, log)
+tests.test_multiply(Tensor, multiply)
+tests.test_multiply_no_grad(Tensor, multiply)
+tests.test_multiply_float(Tensor, multiply)
+tests.test_subclass_treated_as_tensor(Tensor, multiply)
+tests.test_eq(Tensor, eq)
+tests.test_sum(Tensor)
+
+# %%
+class Node:
+    def __init__(self, *children):
+        self.children = list(children)
+
+
+def get_children(node: Node) -> list[Node]:
+    return node.children
+
+
+def topological_sort(node: Any, get_children: Callable) -> list[Any]:
+    """
+    Return all nodes reachable from `node` via `get_children`, in topological order
+    such that each node appears after all of its children (i.e. `node` itself is last).
+    A node can be any object (a `Node` here, a `Tensor` later): only `get_children` looks inside it.
+
+    Should raise an error if the graph contains a cycle.
+    """
+
+    out = []
+    prm = set()
+    tmp = set()
+
+    def visit(node):
+        if node in prm: # first, we check that the node is not already on the graph
+            return 
+        if node in tmp: # then, we check that we have not visited it in this cycle
+            raise ValueError("Cyclical graph!")
+        tmp.add(node)
+
+        for next in get_children(node): 
+            visit(next) # the loop starts, and the code above gets called this continues
+                        # until we hit a node that was in prm or until get_children gets
+                        # to the end of the graph
+
+        out.append(node)
+        prm.add(node)
+        tmp.add(node)
+    visit(node)
+    return out
+
+tests.test_topological_sort_linked_list(topological_sort)
+tests.test_topological_sort_branching(topological_sort)
+tests.test_topological_sort_rejoining(topological_sort)
+tests.test_topological_sort_cyclic(topological_sort)
+
+# %%
+def sorted_computational_graph(tensor: Tensor) -> list[Tensor]:
+    """
+    For a given tensor, return a list of Tensors that make up the nodes of the given Tensor's
+    computational graph, in reverse topological order (i.e. `tensor` should be first).
+    """
+
+    def get_parents(tensor: Tensor) -> list[Tensor]:
+        if tensor.recipe is None:
+            return []
+        return list(tensor.recipe.parents.values())
+
+    return topological_sort(tensor, get_parents)[::-1]
+
+
+a = Tensor([1], requires_grad=True)
+b = Tensor([2], requires_grad=True)
+c = Tensor([3], requires_grad=True)
+d = a * b
+e = c.log()
+f = d * e
+g = f.log()
+name_lookup = {a: "a", b: "b", c: "c", d: "d", e: "e", f: "f", g: "g"}
+
+print([name_lookup[t] for t in sorted_computational_graph(g)])
+
+# %%
+def backprop(end_node: Tensor, end_grad: Tensor | None = None):
+    """Accumulates gradients in the grad field of each leaf node.
+
+    tensor.backward() is equivalent to backprop(tensor).
+
+    end_node:
+        The rightmost node in the computation graph.
+    end_grad:
+        A tensor of the same shape as end_node. Set to all 1s if not specified.
+    """
+    # Get value of end_grad_arr
+    end_grad_arr = np.ones_like(end_node.array) if end_grad is None else end_grad.array
+
+    # Create dict to store gradients
+    grads: dict[Tensor, Arr] = {end_node: end_grad_arr}
+
+    for node in sorted_computational_graph(end_node):
+        # Get the outgrad from the grads dict
+        outgrad = grads.pop(node)
+
+        # (1) If it's a leaf node, then set/update gradient if requires_grad=True, and stop here.
+        if node.is_leaf:
+            if node.requires_grad:
+                node.grad = Tensor(outgrad) if node.grad is None else Tensor(node.grad.array + outgrad)
+
+        # (2) If not a leaf node then it must have a recipe, so we iterate through its parents and
+        # update their grads.
+        else:
+            for argnum, parent in node.recipe.parents.items():
+                # Get backward function, from the fwd function that created `node` from `parent`.
+                back_fn = BACK_FUNCS.get_back_func(node.recipe.func, argnum)
+
+                # Use it to compute the gradient we'll add onto parent from the path `parent -> node
+                # -> ... -> end_node`.
+                in_grad = back_fn(outgrad, node.array, *node.recipe.args, **node.recipe.kwargs)
+
+                # Add this gradient to the grads dict (handling special case where parent is not in
+                # grads yet).
+                grads[parent] = in_grad if (parent not in grads) else grads[parent] + in_grad
+
+
+tests.test_backprop(Tensor)
+tests.test_backprop_branching(Tensor)
+tests.test_backprop_requires_grad_sum(Tensor)
+tests.test_backprop_requires_grad_false(Tensor)
+tests.test_backprop_float_arg(Tensor)
+tests.test_backprop_shared_parent(Tensor)
+tests.test_backprop_grad_accumulation(Tensor)
+tests.test_backprop_broadcast_shapes(Tensor)
+
+# %%
