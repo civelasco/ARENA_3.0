@@ -119,7 +119,7 @@ class SGD:
         """Performs a single optimization step of the SGD algorithm."""
         not_first = len(self.b) > 1
         for param,bb in zip(self.params,self.b):
-            gt = param.grad
+            gt = param.grad.clone()
             if self.lmda:
                 gt += self.lmda*param
             if self.mu:
@@ -166,7 +166,7 @@ class RMSprop:
     @t.inference_mode()
     def step(self) -> None:
         for param,bb,vv in zip(self.params,self.b,self.v):
-            gt = param.grad
+            gt = param.grad.clone()
             if self.lmda:
                 gt += self.lmda*param
             vv *= self.alpha
@@ -219,7 +219,7 @@ class Adam:
     @t.inference_mode()
     def step(self) -> None:
         for param,m,v in zip(self.params,self.m,self.v):
-            gt = param.grad
+            gt = param.grad.clone()
             if self.lmda:
                 gt += self.lmda*param
             m *= self.beta1

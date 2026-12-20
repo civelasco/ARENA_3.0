@@ -179,7 +179,7 @@ def sample_distribution(probs: Tensor, n: int) -> Tensor:
 
     Use t.rand and t.cumsum to do this without any explicit loops.
     """
-    tens_bool = t.rand(n, 1) > t.cumsum(probs, dim=0)
+    tens_bool = t.rand(n, 1) > t.cumsum(probs, dim=0)[:-1]
     return tens_bool.sum(dim=-1)
 
 
@@ -211,7 +211,7 @@ print("Tests passed!")
 def total_price_gather(prices: Tensor, items: Tensor) -> float:
     """Compute the same as total_price_indexing, but use torch.gather."""
     assert items.max() < prices.shape[0]
-    return t.gather(prices,0,items).sum()
+    return t.gather(prices,0,items).sum().item()
 
 
 prices = t.tensor([0.5, 1, 1.5, 2, 2.5])

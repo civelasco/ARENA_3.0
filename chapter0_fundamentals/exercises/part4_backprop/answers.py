@@ -57,7 +57,7 @@ def unbroadcast(broadcasted: Arr, original: Arr) -> Arr:
     dims_to_sum = tuple([i for i, (o,b) in enumerate(zip(original.shape,broadcasted.shape)) if o == 1 and b > 1])
     broadcasted = broadcasted.sum(axis=dims_to_sum,keepdims=True)
     assert broadcasted.shape == original.shape
-    return broadcasted
+    return np.asarray(broadcasted)
 
 
 tests.test_unbroadcast(unbroadcast)

@@ -709,7 +709,7 @@ def get_resnet_for_feature_extraction(n_classes: int) -> ResNet34:
     Returns the ResNet model.
     """
     my_resnet = ResNet34()
-    pretrained_resnet = models.resnet34(weights=models.ResNet34_Weights.IMAGENET1K_V1).to(device)
+    pretrained_resnet = models.resnet34(weights=models.ResNet34_Weights.IMAGENET1K_V1)
     my_resnet = copy_weights(my_resnet, pretrained_resnet).to(device)
     my_resnet.requires_grad_(False)
     my_resnet.seq[-1] = Linear(my_resnet.out_features_per_group[-1],n_classes)

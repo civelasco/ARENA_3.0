@@ -54,7 +54,7 @@ def make_rays_1d(num_pixels: int, y_limit: float) -> Tensor:
     """
     rays = t.zeros((num_pixels,2,3))
     rays[:,1,0] = t.ones(num_pixels)
-    rays[:,1,1] = t.linspace(-1,1,num_pixels)
+    rays[:,1,1] = t.linspace(-y_limit,y_limit,num_pixels)
     return rays
 
 
@@ -233,7 +233,7 @@ def raytrace_mesh(
     intersect = t.linalg.solve(mat,odif)
     s,u,v = intersect.unbind(-1)
     s *= D[...,0]
-    intersecting = ((u >= 0.0) & (v >= 0.0) & (u+v <= 1.0) &~is_singular)
+    intersecting = ((u >= 0.0) & (v >= 0.0) & (u+v <= 1.0) &~is_singular & s>=0)
     s[~intersecting] = float("inf")
     return einops.reduce(s,"i j -> j", "min")
 
@@ -347,7 +347,7 @@ def raytrace_mesh_gpu(
     intersect = t.linalg.solve(mat,odif)
     s,u,v = intersect.unbind(-1)
     s *= D[...,0]
-    intersecting = ((u >= 0.0) & (v >= 0.0) & (u+v <= 1.0) &~is_singular)
+    intersecting = ((u >= 0.0) & (v >= 0.0) & (u+v <= 1.0) &~is_singular & s>=0)
     s[~intersecting] = float("inf")
     return einops.reduce(s,"i j -> j", "min").to("cpu")
 
