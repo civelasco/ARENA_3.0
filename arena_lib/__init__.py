@@ -119,9 +119,13 @@ def setup(day: str, ref: str | None = None):
             _download(root, chapter, ref)
 
     exercises_dir = root / chapter / "exercises"
-    for path in (str(exercises_dir), str(root)):
-        if path not in sys.path:
-            sys.path.append(path)
+    # Prefer the active chapter to any exercise paths registered by an older local setup.
+    exercises_path = str(exercises_dir)
+    if exercises_path in sys.path:
+        sys.path.remove(exercises_path)
+    sys.path.insert(0, exercises_path)
+    if str(root) not in sys.path:
+        sys.path.append(str(root))
     # If only this file was fetched (next to the notebook), find the rest of arena_lib in the downloaded copy
     if str(root / "arena_lib") not in __path__:
         __path__.append(str(root / "arena_lib"))

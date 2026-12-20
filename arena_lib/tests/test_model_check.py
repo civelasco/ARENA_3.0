@@ -14,6 +14,7 @@ import urllib.error
 from pathlib import Path
 
 import pytest
+import yaml
 
 import arena_lib
 
@@ -59,10 +60,9 @@ def test_setup_warns_about_a_model_that_is_gone(openrouter, monkeypatch):
     monkeypatch.setattr(arena_lib, "_warn_if_no_gpu", lambda *args, **kwargs: None)
     openrouter.models = {}  # OpenRouter serves nothing
     with pytest.warns(UserWarning, match=r"\[1\.3\.2\] uses models that are going away") as record:
-        arena_lib.setup(
-            "1.3.2"
-        )  # its list is [openai/gpt-3.5-turbo]; the fake OpenRouter serves nothing
-    assert "OpenRouter no longer serves: openai/gpt-3.5-turbo." in str(record[0].message)
+        arena_lib.setup("1.3.2")  # The fake OpenRouter serves nothing.
+    models = yaml.safe_load((REPO / arena_lib.SYSTEM_REQUIREMENTS).read_text())["1.3.2"]["models"]
+    assert f"OpenRouter no longer serves: {', '.join(models)}." in str(record[0].message)
     assert (
         record[0].filename == __file__
     )  # it points at the line that called setup, i.e. the notebook's cell
