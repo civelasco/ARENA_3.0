@@ -659,16 +659,30 @@ _BLACKMAIL_SHARDS = {
 }
 
 
-def load_blackmail_rollouts(dataset_name: str, rollouts_dir: str, max_workers: int = 8):
+def load_blackmail_rollouts(
+    dataset_name: str,
+    rollouts_dir: str,
+    max_workers: int = 8,
+    path_contains: str | None = None,
+    include_filenames: list[str] | None = None,
+    exclude_filenames: list[str] | None = None,
+):
     """
-    Load every file under one model/condition folder of the blackmail-rollouts dataset, as a pandas DataFrame with
+    Load the files under one model/condition folder of the blackmail-rollouts dataset, as a pandas DataFrame with
     columns `path`, `filename` and `content` (only that folder's rows, so e.g. "scenario_0/" matches one scenario).
+
+    Optionally keep only rows whose path also contains `path_contains`, or whose filename is in `include_filenames` /
+    not in `exclude_filenames`. Almost all the data (~4 GB) is the per-chunk `solutions.json` rollouts, so loading only
+    the files you need keeps host RAM down.
 
     Engineering detail (it doesn't change the result): the shards are downloaded on `max_workers` threads and read
     straight into pandas, rather than through `datasets.load_dataset`, which fetched them more slowly and also wrote
     a ~4 GB Arrow copy of them to disk (cold cache: ~25-60 s -> ~10-20 s).
     """
     import pandas as pd
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
     from huggingface_hub import snapshot_download
 
     shards = _BLACKMAIL_SHARDS.get(rollouts_dir, range(0, 92))
@@ -680,8 +694,20 @@ def load_blackmail_rollouts(dataset_name: str, rollouts_dir: str, max_workers: i
         allow_patterns=data_files,
         max_workers=max_workers,
     )
-    df = pd.concat([pd.read_parquet(f"{root}/{file}") for file in data_files], ignore_index=True)
-    return df[df["path"].str.contains(rollouts_dir, regex=False)].reset_index(drop=True)
+    # Filter each shard in Arrow before converting to pandas (concatenating everything first needed ~22 GB of RAM)
+    dfs = []
+    for file in data_files:
+        shard = pq.read_table(f"{root}/{file}", columns=["path", "filename", "content"])
+        mask = pc.match_substring(shard["path"], rollouts_dir)
+        if path_contains is not None:
+            mask = pc.and_(mask, pc.match_substring(shard["path"], path_contains))
+        if include_filenames is not None:
+            mask = pc.and_(mask, pc.is_in(shard["filename"], value_set=pa.array(include_filenames)))
+        if exclude_filenames is not None:
+            mask = pc.and_(mask, pc.invert(pc.is_in(shard["filename"], value_set=pa.array(exclude_filenames))))
+        dfs.append(shard.filter(mask).to_pandas())
+        del shard
+    return pd.concat(dfs, ignore_index=True)
 
 
 def encode_sentences(embedding_model, sentences: list[str], batch_size: int = 128) -> np.ndarray:
@@ -714,33 +740,22 @@ def average_attention_by_sentences(
 
     Adapted from thought-anchors: attn_funcs.py:_compute_averaged_matrix
     """
-    n_sentences = len(sentence_boundaries)
-    result = np.zeros((n_sentences, n_sentences), dtype=np.float32)
+    bounds = np.asarray(sentence_boundaries, dtype=np.int64).reshape(-1, 2)
 
-    for i in range(n_sentences):
-        row_start, row_end = sentence_boundaries[i]
-        # Clip to valid token range
-        row_start = min(row_start, token_attention.shape[0] - 1)
-        row_end = min(row_end, token_attention.shape[0])
+    def averaging_matrix(n_tokens: int) -> np.ndarray:
+        """Shape (n_sentences, n_tokens): row i is 1 / length on sentence i's tokens (clipped to the matrix), else 0."""
+        start = np.minimum(bounds[:, 0], n_tokens - 1)
+        end = np.minimum(bounds[:, 1], n_tokens)
+        positions = np.arange(n_tokens)
+        inside = (positions >= start[:, None]) & (positions < end[:, None])
+        return inside / np.maximum(inside.sum(axis=1, keepdims=True), 1)
 
-        if row_start >= row_end:
-            continue
-
-        for j in range(n_sentences):
-            col_start, col_end = sentence_boundaries[j]
-            # Clip to valid token range
-            col_start = min(col_start, token_attention.shape[1] - 1)
-            col_end = min(col_end, token_attention.shape[1])
-
-            if col_start >= col_end:
-                continue
-
-            # Average attention in this sentence-to-sentence region
-            region = token_attention[row_start:row_end, col_start:col_end]
-            if region.size > 0:
-                result[i, j] = np.mean(region)
-
-    return result
+    # Entry (i, j) is the mean over rows start_i:end_i and columns start_j:end_j (0 if either range is empty). Two
+    # matrix products give all of them at once, ~10x faster than a loop over sentence pairs. (Prefix sums would be
+    # faster still, but they round away the tiny attention values whose order get_vertical_scores' ranking uses.)
+    n_rows, n_cols = token_attention.shape
+    avg = averaging_matrix(n_rows) @ token_attention.astype(np.float64) @ averaging_matrix(n_cols).T
+    return avg.astype(np.float32)
 
 
 def memory_info() -> str:
